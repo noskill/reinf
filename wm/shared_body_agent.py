@@ -106,22 +106,18 @@ class SharedBodyPPO(PPO):
         return log_prob, distribution.entropy_parts(), None
 
     def compute_entropy_loss(self, entropy, device, dtype, target_entropy=None, return_parts=False):
-        if self.policy.vote_distribution == "categorical":
-            assert len(self.entropy_targets) == 1, "Categorical control has only a vote head"
-            if entropy.ndim == 2:
-                assert entropy.shape[-1] == 1
-                entropy = entropy.squeeze(-1)
-            self.logger.log_scalar("entropy/vote", entropy.mean().item())
-            target_entropy = self.entropy_targets[0] if target_entropy is None else target_entropy
-            return super().compute_entropy_loss(entropy, device, dtype, target_entropy, return_parts)
         targets = self.entropy_targets if target_entropy is None else target_entropy
-        targets = torch.as_tensor(targets, device=device, dtype=dtype)
+        targets = torch.as_tensor(targets, device=device, dtype=dtype).reshape(-1)
         entropy = entropy.to(device=device, dtype=dtype)
         if entropy.ndim == 1:
             entropy = entropy.unsqueeze(-1)
         assert entropy.shape[-1:] == targets.shape
-        error = (entropy - targets) / targets.abs().clamp_min(1.0)
-        loss_items = error.square().sum(-1)
+        if self.policy.vote_distribution == "categorical":
+            _, head_losses = super().compute_entropy_loss(entropy, device, dtype, targets, return_parts=True)
+            loss_items = head_losses.sum(-1)
+        else:
+            error = (entropy - targets) / targets.abs().clamp_min(1.0)
+            loss_items = error.square().sum(-1)
         for index, name in enumerate(("vote", "message")[:len(self.entropy_targets)]):
             self.logger.log_scalar(f"entropy/{name}", entropy[:, index].mean().item())
         loss = loss_items.mean()
