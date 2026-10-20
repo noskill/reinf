@@ -65,6 +65,7 @@ OBS_PAD = 0
 OBS_INITIAL = 1
 OBS_EVENT = 2
 IGNORE_INDEX = -100
+STEP_METRIC_INTERVAL = 10
 
 
 def event_from_text(text: str) -> int:
@@ -115,16 +116,16 @@ def render_event(event_index: int, action: str) -> str:
 
 @dataclass(frozen=True)
 class EventTrajectory:
-    map_context: str | None
-    map_target: str
+    map_input: str | None
+    full_map: str
     initial_observation: str | None
     actions: tuple[int, ...]
     events: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        if not self.map_target:
+        if not self.full_map:
             raise ValueError("A trajectory needs a non-empty MAP reconstruction target")
-        if self.map_context is None and self.initial_observation is None:
+        if self.map_input is None and self.initial_observation is None:
             raise ValueError("A trajectory needs MAP context, START observation, or both")
         if not self.actions or len(self.actions) != len(self.events):
             raise ValueError("A trajectory needs equally sized, non-empty action and event sequences")
@@ -140,7 +141,7 @@ class MapProbeSpec:
 
 
 def build_map_probe_spec(trajectories: Sequence[EventTrajectory]) -> MapProbeSpec:
-    encoded_maps = [trajectory.map_target.encode("utf-8") for trajectory in trajectories]
+    encoded_maps = [trajectory.full_map.encode("utf-8") for trajectory in trajectories]
     map_lengths = {len(encoded_map) for encoded_map in encoded_maps}
     if len(map_lengths) != 1:
         raise ValueError(f"MAP reconstruction probe requires one fixed byte length, got {sorted(map_lengths)}")
@@ -257,8 +258,8 @@ def load_trajectories(paths: Sequence[Path], *, initial_context: str, map_input:
                                      f"expected {transition.text!r}, rendered {rendered!r}")
                 actions.append(ACTION_TO_INDEX[transition.action])
                 events.append(event)
-            map_context, map_target, initial_observation = _contexts(trace, initial_context, map_input)
-            result.append(EventTrajectory(map_context=map_context, map_target=map_target,
+            input_map, full_map, initial_observation = _contexts(trace, initial_context, map_input)
+            result.append(EventTrajectory(map_input=input_map, full_map=full_map,
                                           initial_observation=initial_observation,
                                           actions=tuple(actions), events=tuple(events)))
     if not result:
@@ -272,38 +273,39 @@ def collate_trajectories(batch: Sequence[EventTrajectory]) -> dict[str, torch.Te
     batch_size = len(batch)
     max_steps = max(len(item.events) for item in batch)
     max_states = max_steps + 1
-    map_bytes = [b"" if item.map_context is None else item.map_context.encode("utf-8") for item in batch]
-    map_target_bytes = [item.map_target.encode("utf-8") for item in batch]
+    map_input_bytes = [b"" if item.map_input is None else item.map_input.encode("utf-8") for item in batch]
+    full_map_bytes = [item.full_map.encode("utf-8") for item in batch]
     initial_bytes = [
         b"" if item.initial_observation is None else item.initial_observation.encode("utf-8") for item in batch
     ]
-    max_map_bytes = max(1, max(len(value) for value in map_bytes))
-    max_map_target_bytes = max(len(value) for value in map_target_bytes)
+    max_map_input_bytes = max(1, max(len(value) for value in map_input_bytes))
+    max_full_map_bytes = max(len(value) for value in full_map_bytes)
     max_initial_bytes = max(1, max(len(value) for value in initial_bytes))
 
     kind = torch.full((batch_size, max_states), OBS_PAD, dtype=torch.long)
     initial_tokens = torch.full((batch_size, max_states, max_initial_bytes), PAD_BYTE, dtype=torch.long)
     initial_lengths = torch.zeros((batch_size, max_states), dtype=torch.long)
-    map_tokens = torch.full((batch_size, max_map_bytes), PAD_BYTE, dtype=torch.long)
-    map_lengths = torch.zeros(batch_size, dtype=torch.long)
-    map_target_tokens = torch.full((batch_size, max_map_target_bytes), PAD_BYTE, dtype=torch.long)
-    map_target_lengths = torch.zeros(batch_size, dtype=torch.long)
+    map_input_tokens = torch.full((batch_size, max_map_input_bytes), PAD_BYTE, dtype=torch.long)
+    map_input_lengths = torch.zeros(batch_size, dtype=torch.long)
+    full_map_tokens = torch.full((batch_size, max_full_map_bytes), PAD_BYTE, dtype=torch.long)
+    full_map_lengths = torch.zeros(batch_size, dtype=torch.long)
     event_ids = torch.full((batch_size, max_states), IGNORE_INDEX, dtype=torch.long)
     actions = torch.zeros((batch_size, max_states, len(ACTION_NAMES)), dtype=torch.float32)
     key_padding_mask = torch.ones((batch_size, max_states), dtype=torch.bool)
     next_event_targets = torch.full((batch_size, max_states), IGNORE_INDEX, dtype=torch.long)
 
-    batch_values = zip(batch, map_bytes, map_target_bytes, initial_bytes)
-    for batch_index, (item, encoded_map, encoded_map_target, encoded_initial) in enumerate(batch_values):
+    batch_values = zip(batch, map_input_bytes, full_map_bytes, initial_bytes)
+    for batch_index, (item, encoded_map_input, encoded_full_map, encoded_initial) in enumerate(batch_values):
         state_count = len(item.events) + 1
         kind[batch_index, 0] = OBS_INITIAL
         kind[batch_index, 1:state_count] = OBS_EVENT
-        if encoded_map:
-            map_tokens[batch_index, : len(encoded_map)] = torch.tensor(list(encoded_map), dtype=torch.long)
-            map_lengths[batch_index] = len(encoded_map)
-        map_target_tokens[batch_index, : len(encoded_map_target)] = torch.tensor(
-            list(encoded_map_target), dtype=torch.long)
-        map_target_lengths[batch_index] = len(encoded_map_target)
+        if encoded_map_input:
+            map_input_tokens[batch_index, : len(encoded_map_input)] = torch.tensor(
+                list(encoded_map_input), dtype=torch.long)
+            map_input_lengths[batch_index] = len(encoded_map_input)
+        full_map_tokens[batch_index, : len(encoded_full_map)] = torch.tensor(
+            list(encoded_full_map), dtype=torch.long)
+        full_map_lengths[batch_index] = len(encoded_full_map)
         if encoded_initial:
             initial_tokens[batch_index, 0, : len(encoded_initial)] = torch.tensor(
                 list(encoded_initial), dtype=torch.long)
@@ -320,8 +322,8 @@ def collate_trajectories(batch: Sequence[EventTrajectory]) -> dict[str, torch.Te
               "initial_lengths": initial_lengths,
               "event_ids": event_ids}
     return {"sensor": sensor,
-            "context": {"tokens": map_tokens, "lengths": map_lengths},
-            "map_target": {"tokens": map_target_tokens, "lengths": map_target_lengths},
+            "map_input_data": {"tokens": map_input_tokens, "lengths": map_input_lengths},
+            "full_map_data": {"tokens": full_map_tokens, "lengths": full_map_lengths},
             "actions": actions,
             "key_padding_mask": key_padding_mask,
             "event_targets": event_ids,
@@ -513,11 +515,11 @@ class MapReconstructionProbe(nn.Module):
             features = self.projector(features)
         return torch.einsum("bth,pch->btpc", features, self.weight) + self.bias
 
-    def targets(self, context: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        if set(context) != {"tokens", "lengths"}:
+    def targets(self, full_map_data: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        if set(full_map_data) != {"tokens", "lengths"}:
             raise ValueError("MAP probe context requires exactly tokens and lengths")
-        tokens = context["tokens"]
-        lengths = context["lengths"]
+        tokens = full_map_data["tokens"]
+        lengths = full_map_data["lengths"]
         if tokens.ndim != 2 or lengths.ndim != 1 or tokens.shape[0] != lengths.shape[0]:
             raise ValueError("MAP probe tokens must be [B,L] and lengths must be [B]")
         if tokens.shape[1] != self.map_length or not (lengths == self.map_length).all():
@@ -528,6 +530,34 @@ class MapReconstructionProbe(nn.Module):
             unknown = torch.unique(target_bytes[targets == IGNORE_INDEX]).tolist()
             raise ValueError(f"MAP probe targets contain bytes absent from training: {unknown}")
         return targets
+
+    def hidden_positions(self, map_input_data: Mapping[str, torch.Tensor],
+                         full_map_data: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        """Mark bytes absent from the model's input MAP but present in the full probe-only MAP target.
+
+        The returned [B,P] mask is fixed for the trajectory and excludes S; it does not track which
+        locations the agent has discovered by a particular step.
+        """
+        target_tokens = full_map_data["tokens"]
+        target_lengths = full_map_data["lengths"]
+        if target_tokens.ndim != 2 or target_lengths.ndim != 1:
+            raise ValueError("MAP target tokens must be [B,L] and lengths must be [B]")
+        if target_tokens.shape[1] != self.map_length or not (target_lengths == self.map_length).all():
+            raise ValueError(f"MAP probe expects every target MAP to contain {self.map_length} bytes")
+        target_bytes = target_tokens.index_select(1, self.variable_positions)
+
+        input_tokens = map_input_data["tokens"]
+        input_lengths = map_input_data["lengths"]
+        if input_tokens.ndim != 2 or input_lengths.ndim != 1 or input_lengths.shape != target_lengths.shape:
+            raise ValueError("Input MAP tokens must be [B,L] and lengths must match MAP targets")
+        if (input_lengths == 0).all():
+            hidden = torch.ones_like(target_bytes, dtype=torch.bool)
+        elif (input_lengths == self.map_length).all() and input_tokens.shape[1] == self.map_length:
+            input_bytes = input_tokens.index_select(1, self.variable_positions)
+            hidden = input_bytes != target_bytes
+        else:
+            raise ValueError("Input MAPs must be either absent or have the same byte length as target MAPs")
+        return hidden & (target_bytes != ord("S"))
 
     def metadata(self) -> dict[str, object]:
         return {"map_length": self.map_length,
@@ -627,11 +657,11 @@ def build_model(args: argparse.Namespace) -> nn.Module:
 
 def move_batch(batch, device: torch.device):
     sensor = {name: tensor.to(device) for name, tensor in batch["sensor"].items()}
-    context = {name: tensor.to(device) for name, tensor in batch["context"].items()}
-    map_target = {name: tensor.to(device) for name, tensor in batch["map_target"].items()}
+    map_input_data = {name: tensor.to(device) for name, tensor in batch["map_input_data"].items()}
+    full_map_data = {name: tensor.to(device) for name, tensor in batch["full_map_data"].items()}
     return {"sensor": sensor,
-            "context": context,
-            "map_target": map_target,
+            "map_input_data": map_input_data,
+            "full_map_data": full_map_data,
             "actions": batch["actions"].to(device),
             "key_padding_mask": batch["key_padding_mask"].to(device),
             "event_targets": batch["event_targets"].to(device),
@@ -700,6 +730,26 @@ def map_probe_stats(logits: torch.Tensor, targets: torch.Tensor,
     return byte_correct, byte_total, exact_correct, exact_total, by_step
 
 
+def masked_map_probe_byte_stats(logits: torch.Tensor, targets: torch.Tensor,
+                                key_padding_mask: torch.Tensor,
+                                byte_mask: torch.Tensor) -> tuple[int, int, list[tuple[int, int]]]:
+    if byte_mask.shape != targets.shape:
+        raise ValueError("MAP probe byte mask must match targets [B,P]")
+    if logits.shape[:2] != key_padding_mask.shape or logits.shape[0] != targets.shape[0]:
+        raise ValueError("MAP probe logits, targets, and padding shapes do not align")
+    correct_bytes = logits.argmax(dim=-1) == targets[:, None, :]
+    selected = (~key_padding_mask)[:, :, None] & byte_mask[:, None, :]
+    correct = int(correct_bytes[selected].sum())
+    total = int(selected.sum())
+    by_step = []
+    for step in range(logits.shape[1]):
+        step_selected = selected[:, step]
+        if not (~key_padding_mask[:, step]).any():
+            break
+        by_step.append((int(correct_bytes[:, step][step_selected].sum()), int(step_selected.sum())))
+    return correct, total, by_step
+
+
 def run_epoch(model: nn.Module, loader: DataLoader, *, device: torch.device,
               optimizer: torch.optim.Optimizer | None, grad_clip: float,
               prior_obs_weight: float, map_probes: Mapping[str, MapReconstructionProbe] | None = None,
@@ -727,10 +777,14 @@ def run_epoch(model: nn.Module, loader: DataLoader, *, device: torch.device,
         totals.update({f"{name}_loss": 0.0,
                        f"{name}_byte_correct": 0,
                        f"{name}_byte_total": 0,
+                       f"{name}_hidden_byte_correct": 0,
+                       f"{name}_hidden_byte_total": 0,
                        f"{name}_exact_correct": 0,
                        f"{name}_exact_total": 0,
                        f"{name}_step_byte_correct": [],
                        f"{name}_step_byte_total": [],
+                       f"{name}_step_hidden_byte_correct": [],
+                       f"{name}_step_hidden_byte_total": [],
                        f"{name}_step_exact_correct": [],
                        f"{name}_step_exact_total": []})
 
@@ -739,7 +793,7 @@ def run_epoch(model: nn.Module, loader: DataLoader, *, device: torch.device,
         for raw_batch in loader:
             batch = move_batch(raw_batch, device)
             obs = {"sensor": batch["sensor"],
-                   "context": batch["context"],
+                   "context": batch["map_input_data"],
                    "actions": batch["actions"],
                    "key_padding_mask": batch["key_padding_mask"]}
             output = model(obs)
@@ -749,7 +803,7 @@ def run_epoch(model: nn.Module, loader: DataLoader, *, device: torch.device,
                 hidden_states = hidden_state_sequence(model, output)
             for name, map_probe in map_probes.items():
                 map_probe_logits = map_probe(hidden_states)
-                map_probe_targets = map_probe.targets(batch["map_target"])
+                map_probe_targets = map_probe.targets(batch["full_map_data"])
                 valid_states = ~batch["key_padding_mask"]
                 expanded_targets = map_probe_targets[:, None, :].expand(-1, map_probe_logits.shape[1], -1)
                 valid_logits = map_probe_logits[valid_states]
@@ -757,8 +811,13 @@ def run_epoch(model: nn.Module, loader: DataLoader, *, device: torch.device,
                                                  expanded_targets[valid_states].reshape(-1))
                 map_probe_losses.append(map_probe_loss)
                 probe_stats = map_probe_stats(map_probe_logits, map_probe_targets, batch["key_padding_mask"])
+                hidden_positions = map_probe.hidden_positions(batch["map_input_data"], batch["full_map_data"])
+                hidden_stats = masked_map_probe_byte_stats(map_probe_logits, map_probe_targets,
+                                                           batch["key_padding_mask"], hidden_positions)
                 totals[f"{name}_byte_correct"] += probe_stats[0]
                 totals[f"{name}_byte_total"] += probe_stats[1]
+                totals[f"{name}_hidden_byte_correct"] += hidden_stats[0]
+                totals[f"{name}_hidden_byte_total"] += hidden_stats[1]
                 totals[f"{name}_exact_correct"] += probe_stats[2]
                 totals[f"{name}_exact_total"] += probe_stats[3]
                 for step, stats in enumerate(probe_stats[4]):
@@ -771,6 +830,12 @@ def run_epoch(model: nn.Module, loader: DataLoader, *, device: torch.device,
                     totals[f"{name}_step_byte_total"][step] += stats[1]
                     totals[f"{name}_step_exact_correct"][step] += stats[2]
                     totals[f"{name}_step_exact_total"][step] += stats[3]
+                for step, stats in enumerate(hidden_stats[2]):
+                    if step == len(totals[f"{name}_step_hidden_byte_correct"]):
+                        totals[f"{name}_step_hidden_byte_correct"].append(0)
+                        totals[f"{name}_step_hidden_byte_total"].append(0)
+                    totals[f"{name}_step_hidden_byte_correct"][step] += stats[0]
+                    totals[f"{name}_step_hidden_byte_total"][step] += stats[1]
                 totals[f"{name}_loss"] += float(map_probe_loss.detach())
 
             if isinstance(model, (RSSMDiscretePredictor, TSSMDiscretePredictor)):
@@ -836,7 +901,8 @@ def run_epoch(model: nn.Module, loader: DataLoader, *, device: torch.device,
                "next_txt_exact_acc": totals["next_correct"] / totals["next_total"],
                "trace_all_txt_exact_acc": totals["trace_correct"] / totals["trace_total"]}
     for step, (correct, total) in enumerate(zip(totals["step_correct"], totals["step_total"]), start=1):
-        metrics[f"next_event_acc_step_{step}"] = correct / total
+        if step == 1 or step % STEP_METRIC_INTERVAL == 0:
+            metrics[f"next_event_acc_step_{step}"] = correct / total
 
     if totals["posterior_total"]:
         metrics["posterior_event_acc"] = totals["posterior_correct"] / totals["posterior_total"]
@@ -849,8 +915,17 @@ def run_epoch(model: nn.Module, loader: DataLoader, *, device: torch.device,
         probe_steps = zip(totals[f"{name}_step_byte_correct"], totals[f"{name}_step_byte_total"],
                           totals[f"{name}_step_exact_correct"], totals[f"{name}_step_exact_total"])
         for step, (byte_correct, byte_total, exact_correct, exact_total) in enumerate(probe_steps):
-            metrics[f"{name}_byte_acc_step_{step}"] = byte_correct / byte_total
-            metrics[f"{name}_exact_acc_step_{step}"] = exact_correct / exact_total
+            if step % STEP_METRIC_INTERVAL == 0:
+                metrics[f"{name}_byte_acc_step_{step}"] = byte_correct / byte_total
+                metrics[f"{name}_exact_acc_step_{step}"] = exact_correct / exact_total
+        hidden_total = totals[f"{name}_hidden_byte_total"]
+        if hidden_total:
+            metrics[f"{name}_hidden_byte_acc"] = totals[f"{name}_hidden_byte_correct"] / hidden_total
+        hidden_steps = zip(totals[f"{name}_step_hidden_byte_correct"],
+                           totals[f"{name}_step_hidden_byte_total"])
+        for step, (hidden_correct, hidden_total) in enumerate(hidden_steps):
+            if step % STEP_METRIC_INTERVAL == 0 and hidden_total:
+                metrics[f"{name}_hidden_byte_acc_step_{step}"] = hidden_correct / hidden_total
     return metrics
 
 
@@ -989,9 +1064,9 @@ def main() -> None:
     if args.max_train_trajectories:
         train_trajectories = train_trajectories[: args.max_train_trajectories]
     if args.validation_maps == "unseen":
-        train_maps = {trajectory.map_target for trajectory in train_trajectories}
+        train_maps = {trajectory.full_map for trajectory in train_trajectories}
         validation_trajectories = [trajectory for trajectory in validation_trajectories
-                                   if trajectory.map_target not in train_maps]
+                                   if trajectory.full_map not in train_maps]
         if not validation_trajectories:
             raise ValueError("Validation has no exact MAPs absent from the training set")
     if args.max_validation_trajectories:
@@ -1046,6 +1121,10 @@ def main() -> None:
                 f" val_map_exact={validation_metrics['map_probe_exact_acc']:.4f}"
                 f" val_map_mlp_byte={validation_metrics['map_probe_mlp_byte_acc']:.4f}"
                 f" val_map_mlp_exact={validation_metrics['map_probe_mlp_exact_acc']:.4f}")
+            if "map_probe_hidden_byte_acc" in validation_metrics:
+                probe_summary += (
+                    f" val_map_hidden={validation_metrics['map_probe_hidden_byte_acc']:.4f}"
+                    f" val_map_mlp_hidden={validation_metrics['map_probe_mlp_hidden_byte_acc']:.4f}")
             print(f"epoch={epoch:03d} "
                   f"train_loss={train_metrics['loss']:.4f} "
                   f"train_next={train_metrics['next_event_acc']:.4f} "
