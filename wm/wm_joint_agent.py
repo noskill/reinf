@@ -312,7 +312,7 @@ class BaseWMOnPolicy:
             if self.wm_stability_coef > 0.0:
                 state_out = self.wm_model(obs_new)
                 new_state = state_out["state_seq"]
-                wm_stability_loss, wm_state_drift = self._compute_state_stability_loss(new_state=new_state, 
+                wm_stability_loss, wm_state_drift = self._compute_state_stability_loss(new_state=new_state,
                                                                                        old_state=old_state_seq, key_padding_mask=obs_new["key_padding_mask"])
             wm_loss = wm_loss_base + self.wm_stability_coef * wm_stability_loss
             wm_loss.backward()
@@ -363,25 +363,20 @@ class BaseWMOnPolicy:
                                                              key_padding_mask=obs_new["key_padding_mask"],
                                                              metric="cosine",
                                                              horizon_discount=0.75)
-        intrinsic_rewards = self._compute_intrinsic_rewards(
-            cpc_error_before=cpc_error_before,
-            cpc_error_after=cpc_error_after,
-            sensor_error_before=sensor_error_before,
-            sensor_error_after=sensor_error_after,
-            key_padding_mask=obs_new["key_padding_mask"],
-            divergence_novelty=divergence_novelty,
-            episode_novelty=episode_novelty,
-            cluster_dist_novelty=cluster_dist_novelty,
-            embedding_prediction_error=emb_pred_error,
-        )
-        self._apply_intrinsic_rewards_to_episodes(
-            policy_episodes=policy_episodes,
-            intrinsic_rewards=intrinsic_rewards,
-        )
-        self._log_intrinsic_vs_episode_coverage(
-            intrinsic_rewards=intrinsic_rewards,
-            wm_episodes=wm_new_episodes,
-        )
+        intrinsic_rewards = self._compute_intrinsic_rewards(cpc_error_before=cpc_error_before,
+                                                            cpc_error_after=cpc_error_after,
+                                                            sensor_error_before=sensor_error_before,
+                                                            sensor_error_after=sensor_error_after,
+                                                            key_padding_mask=obs_new["key_padding_mask"],
+                                                            divergence_novelty=divergence_novelty,
+                                                            episode_novelty=episode_novelty,
+                                                            cluster_dist_novelty=cluster_dist_novelty,
+                                                            embedding_prediction_error=emb_pred_error)
+
+        self._apply_intrinsic_rewards_to_episodes(policy_episodes=policy_episodes,
+                                                  intrinsic_rewards=intrinsic_rewards)
+        self._log_intrinsic_vs_episode_coverage(intrinsic_rewards=intrinsic_rewards,
+                                                wm_episodes=wm_new_episodes)
 
         episode_batch = self._prepare_episode_batch(policy_episodes)
         self.train_policy_batch_joint(episode_batch)

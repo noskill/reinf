@@ -422,7 +422,7 @@ def pad_sequence_list(seq_list: List[torch.Tensor], pad_value: float = 0.0, batc
     padded = pad_sequence(seq_list, batch_first=batch_first, padding_value=pad_value)
     max_len = int(lengths.max().item()) if lengths.numel() > 0 else 0
     arange = torch.arange(max_len, device=lengths.device)
-    mask = arange.unsqueeze(0) >= lengths.unsqueeze(1)
+    mask = (arange.unsqueeze(0) >= lengths.unsqueeze(1)).to(padded.device)
     return padded, mask, lengths
 
 

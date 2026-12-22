@@ -303,24 +303,19 @@ class LowLevelAgent(PPO):
                 old_logp_padded,
                 advantages):
             mb_obs, mb_actions, mb_padding, mb_old_logp, mb_advantages = minibatch
-            logp_new_flat, entropy_flat, mu_mb = self.compute_distribution_params(
+            logp_new_flat, entropy_flat, distribution_info = self.compute_distribution_params(
                     mb_obs,
                     mb_actions,
-                    mb_padding,
-                )
+                    mb_padding)
             mb_old_logp_flat = flatten_padded(mb_old_logp.unsqueeze(-1), mb_padding).squeeze(-1).detach()
             advantages_flat = flatten_padded(mb_advantages.unsqueeze(-1), mb_padding).squeeze(-1)
             if mb_old_logp_flat.numel() == 0:
                 continue
             self.optimizer_policy.zero_grad()
             policy_loss, policy_loss_parts = self.policy_loss(
-                mb_old_logp_flat,
-                advantages_flat,
-                entropy_flat,
-                logp_new_flat,
-                mu=mu_mb,
-                return_parts=True,
-            )
+                mb_old_logp_flat, advantages_flat,
+                entropy_flat, logp_new_flat,
+                distribution_info=distribution_info, return_parts=True)
             hindsight_loss = torch.tensor(0.0, dtype=policy_loss.dtype, device=policy_loss.device)
             hindsight_loss_parts = {}
             h_minibatch = None

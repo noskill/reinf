@@ -16,26 +16,60 @@ from wm_joint_agent import JointWMPPO
 class SharedBodyPolicy(nn.Module):
     """Local vote and optional categorical message policy."""
 
-    def __init__(self, head, num_actions, message_symbols, concentration=20.0, vote_distribution="dirichlet"):
+    def __init__(self, head, num_actions, message_symbols, concentration=20.0, vote_distribution="dirichlet",
+                 incoming_message_dim=0, peer_count=0):
         super().__init__()
         if not math.isfinite(concentration) or concentration <= 0:
             raise ValueError("Vote concentration must be finite and positive")
+        if incoming_message_dim < 0 or peer_count < 0:
+            raise ValueError("Incoming message dimensions must be non-negative")
+        if (incoming_message_dim == 0) != (peer_count == 0):
+            raise ValueError("Incoming messages require both positive message width and peer count")
         self.head = head
         self.num_actions = num_actions
         self.message_symbols = message_symbols
         self.concentration = concentration
+        self.incoming_message_dim = incoming_message_dim
+        self.peer_count = peer_count
         if vote_distribution not in ("dirichlet", "categorical"):
             raise ValueError(f"Unknown vote distribution: {vote_distribution}")
         self.vote_distribution = vote_distribution
 
-    def local_logits(self, features):
-        logits = self.head(features)
+    def policy_input(self, state):
+        features = state["features"]
+        if self.peer_count == 0:
+            return features
+        received_message = state["received_message"]
+        message_valid = state["message_valid"]
+        expected_prefix = features.shape[:-1]
+        expected_message_shape = (*expected_prefix, self.peer_count, self.incoming_message_dim)
+        expected_valid_shape = (*expected_prefix, self.peer_count)
+        if received_message.shape != expected_message_shape:
+            raise ValueError(f"Expected received_message {expected_message_shape}, got {tuple(received_message.shape)}")
+        if message_valid.shape != expected_valid_shape:
+            raise ValueError(f"Expected message_valid {expected_valid_shape}, got {tuple(message_valid.shape)}")
+        if message_valid.dtype != torch.bool:
+            raise TypeError("message_valid must be Boolean")
+        if received_message.device != features.device or message_valid.device != features.device:
+            raise ValueError("Policy features and received messages must be on the same device")
+        received_message = received_message.masked_fill(~message_valid.unsqueeze(-1), 0).to(features.dtype)
+        message_input = torch.cat([received_message.flatten(-2), message_valid.to(features.dtype)], dim=-1)
+        return torch.cat([features, message_input], dim=-1)
+
+    def local_logits(self, state):
+        if isinstance(state, torch.Tensor):
+            if self.peer_count:
+                raise TypeError("Message-conditioned policies require a state dictionary")
+            policy_input = state
+        else:
+            policy_input = self.policy_input(state)
+        logits = self.head(policy_input)
         expected = self.num_actions + self.message_symbols
         assert logits.shape[-1] == expected, f"Expected {expected} local policy logits"
         return logits[..., :self.num_actions], logits[..., self.num_actions:]
 
     def forward(self, state, **kwargs):
-        motor, message = self.local_logits(state["features"])
+        motor, message = self.local_logits(state)
         if self.vote_distribution == "categorical":
             return {"vote_logits": motor, "message_logits": message}
         probabilities = motor.softmax(-1)
@@ -172,7 +206,9 @@ class LocalBodyAgent(JointWMPPO):
         policy = self.get_policy_for_action()
         policy.eval()
         features = self.process_states(observation, episode_start.to(self.device)).detach()
-        state = {"features": features}
+        state = {"features": features,
+                 "received_message": observation["sensor"]["message"].detach(),
+                 "message_valid": observation["sensor"]["message_valid"].detach()}
         action, log_prob, distribution = self.agent.sampler.sample_policy(policy, state)
         self._pending = {"observation": detach_tree(observation), "state": state, "action": action,
                          "log_prob": log_prob, "entropy": distribution.entropy()}
@@ -343,8 +379,10 @@ class SharedBodyAgents(AgentGroup):
     def _configuration(self):
         return {"num_agents": self.num_agents, "shared_weights": self.shared_weights,
                 "channel": self.channel, "message_dim": self.message_dim, "num_actions": self.num_actions,
-                "action_distribution": self.agents[0].agent.policy.vote_distribution, "vote_concentration": self.concentration,
-                "wm_transition": "own_vote_messages", "wm_body_action": self.wm_body_action}
+                "action_distribution": self.agents[0].agent.policy.vote_distribution,
+                "vote_concentration": self.concentration,
+                "wm_transition": "own_vote_messages", "wm_body_action": self.wm_body_action,
+                "policy_input": "wm_features_received_message"}
 
     def get_state_dict(self):
         return {"shared_body_config": self._configuration(),
@@ -395,8 +433,10 @@ def create_shared_body_agents(args, env, model_args, logger):
         feature_dim = model.get_feature_size()
         if args.communication == "state" and feature_dim != env.message_dim:
             raise ValueError("State-channel width must equal the WM feature size")
-        head = WMActionHeadPolicy(env.num_actions + message_symbols, env.device, feature_dim)
-        policy = SharedBodyPolicy(head, env.num_actions, message_symbols, args.vote_concentration, args.vote_distribution)
+        policy_input_dim = feature_dim + env.peer_count * (env.message_dim + 1)
+        head = WMActionHeadPolicy(env.num_actions + message_symbols, env.device, policy_input_dim)
+        policy = SharedBodyPolicy(head, env.num_actions, message_symbols, args.vote_concentration,
+                                  args.vote_distribution, env.message_dim, env.peer_count)
         value = LocalValueHead(env.device, feature_dim)
         ppo = SharedBodyPPO(policy=policy, value=value, sampler=VoteMessageSampler(), joint=True,
                   policy_lr=args.policy_lr, num_envs=env.num_envs * (env.num_agents if args.shared_weights else 1),

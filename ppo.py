@@ -3,7 +3,6 @@ import numpy
 import torch
 from torch import optim
 from torch.distributions import TransformedDistribution, Independent
-from sample import NormalActionSampler
 np = numpy
 from pool import EpisodesPoolMixin
 from util import RunningNorm, EpisodeBatch, flatten_padded, to_device
@@ -17,9 +16,8 @@ class PPOBase(VPGBase):
       padding + key_padding_mask; keeps episode boundaries for log-prob eval.
     - Follows valid PPO semantics: fixes old_log_probs and advantages for the
       whole update; recomputes new log_probs/entropy each minibatch/epoch.
-    - Uses a single train_policy interface that takes precomputed
-      log_probs_new (and optional mu for Normal policies) to avoid re-forward
-      duplication and ease maintenance.
+    - Uses a single train_policy interface that takes precomputed log_probs_new
+      and extensible distribution_info to avoid re-forward duplication.
     """
     def __init__(self, policy, value, sampler, policy_lr=0.0001, value_lr=0.001, num_envs=8, discount=0.99, device=torch.device('cpu'), logger=None, log_prefix=None, num_learning_epochs=4, clip_param=None, **kwargs):
         super().__init__(policy, value, sampler, policy_lr=policy_lr, value_lr=value_lr,
@@ -68,34 +66,39 @@ class PPOBase(VPGBase):
             return obs_for_policy
         return states_padded
 
-    def compute_distribution_params(self, observations, actions, key_padding_mask):
-        policy_params = self.sampler.policy_params(
-            self.policy,
-            observations,
-            dict(episode_start=None),
-        )
-        _, logp_new_padded, dist = self.sampler(
-            policy_params,
-            actions=actions,
-            return_distribution=True,
-        )
+    def _compute_distribution(self, policy, observations, actions):
+        policy_params = self.sampler.policy_params(policy, observations, dict(episode_start=None))
+        _, logp_new_padded, dist = self.sampler(policy_params, actions=actions, return_distribution=True)
         try:
             entropy_padded = dist.entropy()
         except NotImplementedError:
             entropy_padded = dist.base_dist.entropy()
+        return logp_new_padded, entropy_padded, dist
+
+    def distribution_info(self, distribution, key_padding_mask):
+        """Return extensible flattened distribution data for policy_loss overrides."""
+        info = {}
+        base = distribution.base_dist if isinstance(distribution, TransformedDistribution) else distribution
+        base_distribution = base.base_dist if isinstance(base, Independent) else base
+        if hasattr(base_distribution, 'loc'):
+            info['mu'] = flatten_padded(base_distribution.loc, key_padding_mask)
+        if hasattr(base_distribution, 'scale'):
+            info['sigma'] = flatten_padded(base_distribution.scale, key_padding_mask)
+        return info
+
+    def compute_distribution_params(self, observations, actions, key_padding_mask):
+        logp_new_padded, entropy_padded, distribution = self._compute_distribution(
+            self.policy, observations, actions)
 
         logp_new_flat = flatten_padded(logp_new_padded.unsqueeze(-1), key_padding_mask).squeeze(-1)
         entropy_flat = flatten_padded(entropy_padded.unsqueeze(-1), key_padding_mask).squeeze(-1)
+        distribution_info = self.distribution_info(distribution, key_padding_mask)
+        return logp_new_flat, entropy_flat, distribution_info
 
-        mu_mb = None
-        if isinstance(self.sampler, NormalActionSampler):
-            base = dist.base_dist if isinstance(dist, TransformedDistribution) else dist
-            base_normal = base.base_dist if isinstance(base, Independent) else base
-            if hasattr(base_normal, 'loc'):
-                mu_padded = base_normal.loc  # [B,T,A]
-                mu_flat = flatten_padded(mu_padded, key_padding_mask)
-                mu_mb = mu_flat
-        return logp_new_flat, entropy_flat, mu_mb
+    def clip_gradients(self, joint=False):
+        torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1)
+        if joint:
+            torch.nn.utils.clip_grad_norm_(self.value.parameters(), 0.4)
 
 
     def train_policy_batch_joint(self, episode_batch: EpisodeBatch, num_minibatches: int = 4):
@@ -159,11 +162,8 @@ class PPOBase(VPGBase):
                 returns_padded):
 
             mb_obs, mb_actions, mb_padding, mb_old_logp, mb_advantages, ret_mb = minibatch
-            logp_new_flat, entropy_flat, mu_mb = self.compute_distribution_params(
-                    mb_obs,
-                    mb_actions,
-                    mb_padding,
-                )
+            logp_new_flat, entropy_flat, distribution_info = self.compute_distribution_params(
+                mb_obs, mb_actions, mb_padding)
             mb_old_logp_flat = flatten_padded(mb_old_logp.unsqueeze(-1), mb_padding).squeeze(-1).detach()
             advantages_flat = flatten_padded(mb_advantages.unsqueeze(-1), mb_padding).squeeze(-1)
             if mb_old_logp_flat.numel() == 0:
@@ -178,19 +178,13 @@ class PPOBase(VPGBase):
             mb_value_obs_flat = self._flatten_states(mb_value_obs, mb_padding)
             value_loss = self.value_loss(mb_value_obs_flat, mb_returns_flat)
 
-            policy_loss = self.policy_loss(
-                mb_old_logp_flat,
-                advantages_flat,
-                entropy_flat,
-                logp_new_flat,
-                mu=mu_mb,
-            )
+            policy_loss = self.policy_loss(mb_old_logp_flat, advantages_flat, entropy_flat, logp_new_flat,
+                                           distribution_info=distribution_info)
 
             joint_loss = policy_loss + value_loss
             joint_loss.backward()
             # Gradient clipping
-            torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1)
-            torch.nn.utils.clip_grad_norm_(self.value.parameters(), 0.4)
+            self.clip_gradients(joint=True)
             self.log_grads()
             self.optimizer_policy.step()
 
@@ -273,37 +267,29 @@ class PPOBase(VPGBase):
                 old_logp_padded,
                 advantages):
             mb_obs, mb_actions, mb_padding, mb_old_logp, mb_advantages = minibatch
-            logp_new_flat, entropy_flat, mu_mb = self.compute_distribution_params(
-                    mb_obs,
-                    mb_actions,
-                    mb_padding,
-                )
+            logp_new_flat, entropy_flat, distribution_info = self.compute_distribution_params(
+                mb_obs, mb_actions, mb_padding)
             mb_old_logp_flat = flatten_padded(mb_old_logp.unsqueeze(-1), mb_padding).squeeze(-1).detach()
             advantages_flat = flatten_padded(mb_advantages.unsqueeze(-1), mb_padding).squeeze(-1)
             if mb_old_logp_flat.numel() == 0:
                 continue
             self.optimizer_policy.zero_grad()
-            policy_loss = self.policy_loss(mb_old_logp_flat, advantages_flat, entropy_flat, logp_new_flat, mu=mu_mb)
+            policy_loss = self.policy_loss(
+                mb_old_logp_flat, advantages_flat, entropy_flat, logp_new_flat,
+                distribution_info=distribution_info)
             policy_loss.backward()
             # Gradient clipping
-            torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1)
+            self.clip_gradients()
             self.log_grads()
 
             self.optimizer_policy.step()
 
         self.policy_old.load_state_dict(self.policy.state_dict())
 
-    def policy_loss(
-        self,
-        log_probs_old,
-        advantages,
-        entropy,
-        log_probs_new,
-        mu=None,
-        target_entropy=None,
-        return_parts=False,
-        loss_log_prefix=None,
-    ):
+    def policy_loss(self, log_probs_old, advantages,
+                    entropy, log_probs_new, distribution_info=None, 
+                    mu=None, target_entropy=None, return_parts=False, 
+                    loss_log_prefix=None):
         # Shape alignment and checks
         for name, t in (('log_probs_old', log_probs_old), ('advantages', advantages), ('entropy', entropy), ('log_probs_new', log_probs_new)):
             assert t.dim() in (1, 2), f"{name} must be 1D or 2D, got {t.shape}"
@@ -327,6 +313,11 @@ class PPOBase(VPGBase):
             target_entropy=target_entropy,
             return_parts=True,
         )
+
+        if distribution_info is not None:
+            if mu is not None:
+                raise ValueError("Pass either distribution_info or mu, not both")
+            mu = distribution_info.get('mu')
 
         # Optional mu regularizer
         mu_loss = torch.tensor(0.0, device=self.device)
